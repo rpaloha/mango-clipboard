@@ -1,0 +1,8 @@
+[package]
+name = "mango-clipboard"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rustix = { version = "1", features = ["event"] }
+wl-clipboard-rs = "0.9.5"

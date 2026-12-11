@@ -11,8 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::ioctl_fionbio;
 use wl_clipboard_rs::copy::{MimeType, Options, Source};
-use wl_clipboard_rs::paste::Seat;
+use wl_clipboard_rs::paste::{Error as ClipboardError, Seat};
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
 
 const MAX_ENTRIES: usize = 50;
@@ -114,6 +115,7 @@ fn preferred_type(types: &[String]) -> Option<(&str, Format)> {
 }
 
 fn receive(mut pipe: impl Read + AsFd) -> io::Result<Vec<u8>> {
+    ioctl_fionbio(&pipe, true)?;
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
     let mut data = Vec::new();
     let mut buffer = [0; 8192];
@@ -134,7 +136,18 @@ fn receive(mut pipe: impl Read + AsFd) -> io::Result<Vec<u8>> {
             }
         }
 
-        let count = pipe.read(&mut buffer)?;
+        let count = match pipe.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if count == 0 {
             return Ok(data);
         }
@@ -249,7 +262,15 @@ fn daemon() -> Result<(), Box<dyn Error>> {
             continue;
         };
         let generation = history.lock().unwrap().generation;
-        let Ok(data) = receive(offer.receive(mime)?) else {
+        let pipe = match offer.receive(mime) {
+            Ok(pipe) => pipe,
+            Err(ClipboardError::PipeCreation(error)) => {
+                eprintln!("mango-clipboard: nie udało się utworzyć potoku transferu: {error}");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(data) = receive(pipe) else {
             continue;
         };
         if !data.is_empty()
@@ -331,5 +352,64 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("daemon") => daemon(),
         Some("menu") | None => menu(),
         _ => Err(io::Error::other("użycie: mango-clipboard [menu|daemon]").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_transient_read_errors_and_receives_data_until_eof() {
+        struct InterruptedReader(UnixStream, std::array::IntoIter<io::ErrorKind, 2>);
+
+        impl AsFd for InterruptedReader {
+            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+                self.0.as_fd()
+            }
+        }
+
+        impl Read for InterruptedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if let Some(error) = self.1.next() {
+                    return Err(error.into());
+                }
+                self.0.read(buffer)
+            }
+        }
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"synthetic clipboard entry").unwrap();
+        drop(writer);
+        let reader = InterruptedReader(
+            reader,
+            [io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted].into_iter(),
+        );
+
+        assert_eq!(receive(reader).unwrap(), b"synthetic clipboard entry");
+    }
+
+    #[test]
+    fn times_out_if_the_writer_stalls_after_sending_data() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"partial entry").unwrap();
+
+        assert_eq!(receive(reader).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(writer);
+    }
+
+    #[test]
+    fn accepts_the_size_limit_and_rejects_an_extra_byte() {
+        for size in [MAX_ENTRY_BYTES, MAX_ENTRY_BYTES + 1] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            let writing = thread::spawn(move || writer.write_all(&vec![0x5a; size]));
+            let result = receive(reader);
+            writing.join().unwrap().unwrap();
+            if size == MAX_ENTRY_BYTES {
+                assert_eq!(result.unwrap().len(), size);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+            }
+        }
     }
 }
